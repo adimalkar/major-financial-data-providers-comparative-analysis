@@ -86,21 +86,40 @@ Evaluate Yahoo, CRSP, and Compustat for analyst use cases using a weighted data-
     output_path.write_text(text, encoding="utf-8")
 
 
+import logging
+
+# Configure basic logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler()]
+)
+logger = logging.getLogger(__name__)
+
 def main() -> None:
     root = Path(__file__).resolve().parent
     data_dir = root / "FE511_Project"
     outputs_dir = root / "outputs"
     docs_dir = root / "docs"
 
+    logger.info("Starting data quality scorecard generation...")
     dq = build_data_quality_scorecard(
         data_dir=data_dir,
         config_path=root / "config" / "quality_thresholds.yaml",
         output_csv_path=outputs_dir / "provider_data_quality_scorecard.csv",
         output_md_path=outputs_dir / "provider_data_quality_scorecard.md",
     )
+    
+    logger.info("Calculating provider risk metrics...")
     risk = build_provider_risk_metrics(data_dir, outputs_dir / "provider_risk_metrics.csv")
+    
+    logger.info("Computing factor exposure summaries...")
     factor = build_factor_exposure_summary(data_dir, outputs_dir / "factor_exposure_summary.csv")
+    
+    logger.info("Executing scenario sensitivity analysis...")
     build_scenario_sensitivity(data_dir, outputs_dir / "scenario_sensitivity_analysis.csv")
+    
+    logger.info("Building final recommendation matrix...")
     recommendation = _build_recommendation_matrix(
         dq,
         risk,
@@ -108,6 +127,8 @@ def main() -> None:
         output_csv=outputs_dir / "recommendation_matrix.csv",
         output_md=docs_dir / "recommendation_matrix.md",
     )
+    
+    logger.info("Writing executive summary...")
     _write_executive_summary(
         dq,
         risk,
@@ -115,7 +136,7 @@ def main() -> None:
         output_path=docs_dir / "executive_summary.md",
     )
 
-    print("Pipeline complete. Generated files in outputs/ and docs/.")
+    logger.info("Pipeline complete. Generated artifacts in outputs/ and docs/.")
 
 
 if __name__ == "__main__":
