@@ -45,6 +45,7 @@ def _build_recommendation_matrix(
             merged[col] = merged[col].round(4)
 
     output_csv.parent.mkdir(parents=True, exist_ok=True)
+    output_md.parent.mkdir(parents=True, exist_ok=True)
     merged.to_csv(output_csv, index=False)
     output_md.write_text(merged.to_markdown(index=False), encoding="utf-8")
     return merged
@@ -56,10 +57,12 @@ def _write_executive_summary(
     recommendation: pd.DataFrame,
     output_path: Path,
 ) -> None:
-    top_quality = dq.sort_values("weighted_score", ascending=False).iloc[0]["provider"]
-    top_sharpe = risk.sort_values("sharpe_ratio", ascending=False).iloc[0]["provider"]
+    top_quality = dq.sort_values("weighted_score", ascending=False).iloc[0]["provider"] if not dq.empty else "N/A"
+    top_sharpe = risk.sort_values("sharpe_ratio", ascending=False).iloc[0]["provider"] if not risk.empty else "N/A"
 
     def top_provider(col: str) -> str:
+        if recommendation.empty or col not in recommendation.columns:
+            return "N/A"
         return recommendation.sort_values(col, ascending=False).iloc[0]["provider"]
 
     text = f"""# Executive Summary

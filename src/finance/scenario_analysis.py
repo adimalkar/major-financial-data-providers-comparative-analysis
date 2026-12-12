@@ -5,9 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List
 
+import numpy as np
 import pandas as pd
 
-from .returns import build_market_proxy, load_provider_return_series
+from .returns import _clean_return_series, build_market_proxy, load_provider_return_series
 
 
 def _scenario_labels(market_returns: pd.Series) -> pd.Series:
@@ -18,28 +19,33 @@ def _scenario_labels(market_returns: pd.Series) -> pd.Series:
 
 
 def _window_sensitivity(returns: pd.Series, windows: List[int]) -> Dict[str, float]:
+    clean = pd.to_numeric(returns, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
     out: Dict[str, float] = {}
     for window in windows:
-        if len(returns) < window:
+        if window <= 0:
+            raise ValueError(f"Window size must be positive, got {window}.")
+        if len(clean) < window:
             out[f"mean_return_{window}d"] = 0.0
             continue
-        out[f"mean_return_{window}d"] = float(returns.tail(window).mean())
+        out[f"mean_return_{window}d"] = float(clean.tail(window).mean())
     return out
 
 
 def build_scenario_sensitivity(data_dir: Path, output_path: Path) -> pd.DataFrame:
     provider_returns = load_provider_return_series(data_dir)
-    market = build_market_proxy(provider_returns).dropna()
+    market = _clean_return_series(build_market_proxy(provider_returns))
     labels = _scenario_labels(market)
 
     rows = []
     windows = [63, 126, 252]
     for provider, ret in provider_returns.items():
-        aligned = pd.concat([ret, labels], axis=1, join="inner").dropna()
-        aligned.columns = ["returns", "scenario"]
-        bull_mean = float(aligned.loc[aligned["scenario"] == "bull", "returns"].mean())
-        bear_mean = float(aligned.loc[aligned["scenario"] == "bear", "returns"].mean())
-        sensitivity = _window_sensitivity(ret.dropna(), windows)
+        clean_ret = _clean_return_series(ret).rename("returns")
+        aligned = pd.concat([clean_ret, labels.rename("scenario")], axis=1, join="inner").dropna()
+        bull_series = aligned.loc[aligned["scenario"] == "bull", "returns"]
+        bear_series = aligned.loc[aligned["scenario"] == "bear", "returns"]
+        bull_mean = float(bull_series.mean()) if not bull_series.empty else 0.0
+        bear_mean = float(bear_series.mean()) if not bear_series.empty else 0.0
+        sensitivity = _window_sensitivity(clean_ret, windows)
         rows.append(
             {
                 "provider": provider,
@@ -50,7 +56,19 @@ def build_scenario_sensitivity(data_dir: Path, output_path: Path) -> pd.DataFram
             }
         )
 
-    df = pd.DataFrame(rows).sort_values("regime_delta_bull_minus_bear", ascending=False).reset_index(drop=True)
+    df = (
+        pd.DataFrame(rows).sort_values("regime_delta_bull_minus_bear", ascending=False).reset_index(drop=True)
+        if rows
+        else pd.DataFrame(
+            columns=[
+                "provider",
+                "bull_mean_return",
+                "bear_mean_return",
+                "regime_delta_bull_minus_bear",
+                *(f"mean_return_{w}d" for w in windows),
+            ]
+        )
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(output_path, index=False)
     return df

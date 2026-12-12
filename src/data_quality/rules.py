@@ -5,17 +5,22 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict
 
+import pandas as pd
 import yaml
 
 
 def load_quality_config(config_path: Path) -> Dict:
     with config_path.open("r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        config = yaml.safe_load(f)
+    if not isinstance(config, dict) or "weights" not in config or "thresholds" not in config:
+        raise ValueError(f"Invalid quality config structure in {config_path}")
+    return config
 
 
 def evaluate_thresholds(scores: Dict[str, float], thresholds: Dict[str, float]) -> Dict[str, str]:
     evaluation = {}
     for metric, threshold in thresholds.items():
-        value = float(scores.get(metric, 0.0))
+        raw_value = scores.get(metric, 0.0)
+        value = 0.0 if raw_value is None or pd.isna(raw_value) else float(raw_value)
         evaluation[f"{metric}_status"] = "pass" if value >= float(threshold) else "fail"
     return evaluation

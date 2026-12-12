@@ -1,6 +1,19 @@
-import pandas as pd
+from pathlib import Path
 
-from src.finance.risk_metrics import annualized_return, max_drawdown, sharpe_ratio
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.finance.factor_model import _ols_alpha_beta
+from src.finance.returns import _build_compustat_returns, _to_datetime, build_market_proxy
+from src.finance.risk_metrics import (
+    annualized_return,
+    annualized_volatility,
+    max_drawdown,
+    sharpe_ratio,
+    sortino_ratio,
+)
+from src.finance.scenario_analysis import _window_sensitivity, build_scenario_sensitivity
 
 
 def test_annualized_return_positive_series():
@@ -9,12 +22,136 @@ def test_annualized_return_positive_series():
     assert value > 0
 
 
+def test_annualized_return_edge_cases():
+    assert annualized_return(pd.Series(dtype=float)) == 0.0
+    assert annualized_return(pd.Series([-1.0])) == -1.0
+    assert annualized_return(pd.Series([-1.5, 0.2])) == -1.0
+    # NaN / inf entries must not inflate the observation-count denominator.
+    r_clean = annualized_return(pd.Series([0.01, 0.02]))
+    r_dirty = annualized_return(pd.Series([0.01, np.nan, np.inf, 0.02]))
+    assert r_dirty == pytest.approx(r_clean)
+
+
+def test_annualized_volatility_edge_cases():
+    assert annualized_volatility(pd.Series(dtype=float)) == 0.0
+    assert annualized_volatility(pd.Series([0.03])) == 0.0
+    assert annualized_volatility(pd.Series([0.03, np.nan])) == 0.0
+
+
 def test_sharpe_ratio_flat_series():
     returns = pd.Series([0.0] * 50)
     assert sharpe_ratio(returns) == 0.0
+    assert sharpe_ratio(pd.Series([0.01] * 20)) == 0.0
+    assert sharpe_ratio(pd.Series([0.02])) == 0.0
+
+
+def test_sortino_ratio_uses_mar_downside_deviation():
+    assert sortino_ratio(pd.Series(dtype=float)) == 0.0
+    assert sortino_ratio(pd.Series([0.02, 0.03, 0.01]), risk_free_annual=0.0) == 0.0
+
+    # Identical negative returns should yield finite downside deviation, not 0.0 from std(ddof=1).
+    returns = pd.Series([0.02, 0.02, -0.05, -0.05])
+    expected_downside_dev = np.sqrt(np.mean(np.array([0.0, 0.0, -0.05, -0.05]) ** 2))
+    expected_sortino = (returns.mean() / expected_downside_dev) * np.sqrt(252)
+    assert sortino_ratio(returns, risk_free_annual=0.0) == pytest.approx(expected_sortino)
+
+    # Single downside day out of 10 must not return 0.0 due to ddof=1 NaN.
+    single_crash = pd.Series([0.01] * 9 + [-0.10])
+    assert sortino_ratio(single_crash, risk_free_annual=0.0) < 0.0
 
 
 def test_max_drawdown_expected_sign():
     returns = pd.Series([0.10, -0.20, 0.05])
     dd = max_drawdown(returns)
-    assert dd < 0
+    assert dd == pytest.approx(-0.20)
+
+
+def test_max_drawdown_initial_loss_and_wipeout():
+    assert max_drawdown(pd.Series(dtype=float)) == 0.0
+    assert max_drawdown(pd.Series([-0.20])) == pytest.approx(-0.20)
+    assert max_drawdown(pd.Series([-0.10, -0.10])) == pytest.approx(-0.19)
+    assert max_drawdown(pd.Series([0.10, -1.0, 0.50])) == pytest.approx(-1.0)
+
+
+def test_timezone_date_normalization_aligns_providers():
+    dates = pd.Series(
+        [
+            "2024-01-02 00:00:00-05:00",
+            "2024-06-03 00:00:00-04:00",
+            "2024-07-01 00:00:00+05:30",
+        ]
+    )
+    parsed = _to_datetime(dates)
+    assert list(parsed) == [
+        pd.Timestamp("2024-01-02"),
+        pd.Timestamp("2024-06-03"),
+        pd.Timestamp("2024-07-01"),
+    ]
+
+    idx_tz = _to_datetime(pd.Series(["2024-01-02 00:00:00-05:00", "2024-01-03 00:00:00-05:00"]))
+    idx_naive = _to_datetime(pd.Series(["2024-01-02", "2024-01-03"]))
+    y = pd.Series([0.02, 0.04], index=idx_tz, name="Yahoo")
+    c = pd.Series([0.00, 0.02], index=idx_naive, name="CRSP")
+    proxy = build_market_proxy({"Yahoo": y, "CRSP": c})
+    assert list(proxy.values) == pytest.approx([0.01, 0.03])
+    assert build_market_proxy({}).empty
+
+
+def test_compustat_returns_adjusts_splits_and_ignores_bad_prices():
+    df = pd.DataFrame(
+        {
+            "gvkey": ["001", "001", "001"],
+            "datadate": ["2020-08-28", "2020-08-31", "2020-09-01"],
+            "prccd": [400.0, 100.0, 0.0],
+            "ajexdi": [4.0, 1.0, 1.0],
+            "trfd": [1.0, 1.0, 1.0],
+        }
+    )
+    ret = _build_compustat_returns(df)
+    assert len(ret) == 1
+    assert ret.iloc[0] == pytest.approx(0.0)
+
+
+def test_ols_alpha_beta_degenerate_and_duplicate_inputs():
+    idx = pd.date_range("2024-01-01", periods=20, freq="D")
+    const_mkt = pd.Series([0.001] * 20, index=idx)
+    y = pd.Series(np.linspace(0.0, 0.01, 20), index=idx)
+    fit = _ols_alpha_beta(y, const_mkt)
+    assert fit["beta"] == 0.0
+    assert fit["r_squared"] == 0.0
+
+    # Duplicate timestamps and extreme negative returns should not crash or flip alpha sign.
+    dup_idx = pd.DatetimeIndex([pd.Timestamp("2024-01-01")] * 6 + list(idx[1:10]))
+    y_crash = pd.Series([-1.2] * len(dup_idx), index=dup_idx)
+    x_valid = pd.Series(np.linspace(-0.02, 0.02, len(dup_idx)), index=dup_idx)
+    fit_crash = _ols_alpha_beta(y_crash, x_valid)
+    assert fit_crash["alpha_annual"] == -1.0
+    assert 0.0 <= fit_crash["r_squared"] <= 1.0
+
+
+def test_scenario_analysis_empty_regime_and_invalid_window(tmp_path: Path):
+    with pytest.raises(ValueError):
+        _window_sensitivity(pd.Series([0.01, 0.02]), [0])
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    dates = pd.date_range("2024-01-01", periods=10, freq="D").strftime("%Y-%m-%d")
+    pd.DataFrame({"Date": dates, "returns": [0.01] * 10}).to_csv(
+        data_dir / "yahoo_portfolio_history.csv", index=False
+    )
+    pd.DataFrame({"date": dates, "returns": [0.02] * 10}).to_csv(
+        data_dir / "crsp_portfolio_history.csv", index=False
+    )
+    pd.DataFrame(
+        {
+            "gvkey": ["001"] * 10,
+            "datadate": dates,
+            "prccd": np.linspace(100.0, 110.0, 10),
+            "ajexdi": [1.0] * 10,
+            "trfd": [1.0] * 10,
+        }
+    ).to_csv(data_dir / "compustat_daily_prices.csv", index=False)
+
+    out_df = build_scenario_sensitivity(data_dir, tmp_path / "scenario.csv")
+    assert not out_df.isna().any().any()
+    assert (out_df["bear_mean_return"] == 0.0).all()

@@ -1,8 +1,18 @@
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+import pytest
+import yaml
 
-from src.data_quality.metrics import completeness_score, timeliness_score, uniqueness_score
+from src.data_quality.metrics import (
+    clamp_0_100,
+    completeness_score,
+    consistency_score,
+    timeliness_score,
+    uniqueness_score,
+)
+from src.data_quality.rules import evaluate_thresholds
 from src.data_quality.scorecard import build_data_quality_scorecard
 
 
@@ -12,10 +22,18 @@ def test_completeness_score_simple_case():
     assert 74.0 <= score <= 76.0
 
 
+def test_completeness_score_penalizes_missing_required_columns():
+    df = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+    score = completeness_score(df, ["a", "b", "missing_col"])
+    assert score == pytest.approx(200.0 / 3.0)
+    assert completeness_score(pd.DataFrame(), ["a"]) == 0.0
+
+
 def test_uniqueness_score_detects_duplicates():
     df = pd.DataFrame({"id": [1, 1, 2], "v": [10, 11, 12]})
     score = uniqueness_score(df, ["id"])
     assert 66.0 <= score <= 67.0
+    assert uniqueness_score(df, ["id", "missing_key"]) == 0.0
 
 
 def test_timeliness_score_degrades_with_lag():
@@ -23,6 +41,114 @@ def test_timeliness_score_degrades_with_lag():
     stale = pd.Timestamp("2024-01-10")
     assert timeliness_score(fresh, fresh) == 100.0
     assert timeliness_score(stale, fresh) < 1.0
+
+
+def test_timeliness_score_handles_nat_and_timezones():
+    assert timeliness_score(pd.NaT, pd.Timestamp("2025-01-10")) == 0.0
+    assert timeliness_score(pd.Timestamp("2025-01-10"), None) == 0.0
+    tz_same_day = pd.Timestamp("2025-01-10 00:00:00-05:00")
+    naive_same_day = pd.Timestamp("2025-01-10")
+    assert timeliness_score(tz_same_day, naive_same_day) == 100.0
+    tz_prev_day = pd.Timestamp("2024-12-30 00:00:00-05:00")
+    naive_next_day = pd.Timestamp("2024-12-31")
+    assert timeliness_score(tz_prev_day, naive_next_day) == pytest.approx(100.0 * (1.0 - 1.0 / 365.0))
+
+
+def test_clamp_and_consistency_and_thresholds_edge_cases():
+    assert clamp_0_100(float("nan")) == 0.0
+    assert clamp_0_100(-10.0) == 0.0
+    assert clamp_0_100(150.0) == 100.0
+
+    s = pd.Series([-2.0, "2.0", float("inf"), None])
+    assert consistency_score(s) == pytest.approx(80.0)
+    assert consistency_score(pd.Series([float("inf"), None])) == 0.0
+
+    eval_out = evaluate_thresholds(
+        {"a": None, "b": float("nan"), "c": 80.0},
+        {"a": 50, "b": 50, "c": 80},
+    )
+    assert eval_out == {"a_status": "fail", "b_status": "fail", "c_status": "pass"}
+
+
+def test_scorecard_recognizes_datadate_and_validates_weights(tmp_path: Path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    pd.DataFrame(
+        {
+            "Date": ["2024-12-30 00:00:00-05:00"],
+            "total_value": [100.0],
+            "returns": [0.01],
+            "cumulative_returns": [1.01],
+        }
+    ).to_csv(data_dir / "yahoo_portfolio_history.csv", index=False)
+    pd.DataFrame(
+        {
+            "date": ["2024-12-31"],
+            "permno": [1],
+            "ticker": ["AAPL"],
+            "prc": [100.0],
+            "ret": [0.01],
+            "cfacpr": [1.0],
+        }
+    ).to_csv(data_dir / "crsp_daily_data.csv", index=False)
+    pd.DataFrame(
+        {
+            "datadate": ["2025-12-09", "2025-12-15"],
+            "gvkey": [1000, 1000],
+            "tic": ["AAPL", "AAPL"],
+            "prccd": [200.0, np.nan],
+            "ajexdi": [1.0, np.nan],
+            "trfd": [1.0, np.nan],
+        }
+    ).to_csv(data_dir / "compustat_daily_prices.csv", index=False)
+    pd.DataFrame(columns=["Dividends", "Stock Splits"]).to_csv(
+        data_dir / "meta_ticker_yahoo.csv", index=False
+    )
+
+    cfg_path = tmp_path / "quality.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "weights": {
+                    "coverage_availability": 2.0,
+                    "timeliness_reliability": 2.0,
+                    "corporate_actions_integrity": 2.0,
+                    "historical_survivorship": 2.0,
+                    "schema_consistency": 1.0,
+                    "cross_source_consistency": 1.0,
+                },
+                "thresholds": {"timeliness_reliability": 70},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sc = build_data_quality_scorecard(
+        data_dir=data_dir,
+        config_path=cfg_path,
+        output_csv_path=tmp_path / "out" / "dq.csv",
+        output_md_path=tmp_path / "md" / "dq.md",
+    )
+    comp_row = sc[sc["provider"] == "Compustat"].iloc[0]
+    yahoo_row = sc[sc["provider"] == "Yahoo"].iloc[0]
+    assert comp_row["timeliness_reliability"] == 100.0
+    assert comp_row["timeliness_reliability_status"] == "pass"
+    assert yahoo_row["corporate_actions_integrity"] == 0.0
+    assert 0.0 <= comp_row["weighted_score"] <= 100.0
+
+    bad_cfg = tmp_path / "bad_quality.yaml"
+    bad_cfg.write_text(
+        yaml.safe_dump({"weights": {"coverage_availability": -1.0}, "thresholds": {}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        build_data_quality_scorecard(
+            data_dir=data_dir,
+            config_path=bad_cfg,
+            output_csv_path=tmp_path / "out2" / "dq.csv",
+            output_md_path=tmp_path / "md2" / "dq.md",
+        )
 
 
 def test_build_data_quality_scorecard(tmp_path: Path):
@@ -35,3 +161,5 @@ def test_build_data_quality_scorecard(tmp_path: Path):
     )
     assert not scorecard.empty
     assert {"provider", "weighted_score"}.issubset(scorecard.columns)
+    comp = scorecard[scorecard["provider"] == "Compustat"].iloc[0]
+    assert comp["timeliness_reliability"] == 100.0

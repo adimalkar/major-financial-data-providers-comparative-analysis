@@ -14,50 +14,67 @@ from .returns import load_provider_return_series
 TRADING_DAYS = 252
 
 
+def _clean_returns(returns: pd.Series) -> pd.Series:
+    return (
+        pd.to_numeric(returns, errors="coerce")
+        .replace([np.inf, -np.inf], np.nan)
+        .dropna()
+    )
+
+
 def annualized_return(returns: pd.Series) -> float:
-    if returns.empty:
+    clean = _clean_returns(returns)
+    if clean.empty:
         return 0.0
-    compounded = float((1.0 + returns).prod())
-    years = max(len(returns) / TRADING_DAYS, 1e-9)
-    return compounded ** (1.0 / years) - 1.0
+    if (clean <= -1.0).any():
+        return -1.0
+    years = max(len(clean) / TRADING_DAYS, 1e-9)
+    exponent = float(np.log1p(clean).sum()) / years
+    if exponent >= 709.0:
+        return float("inf")
+    return float(np.expm1(exponent))
 
 
 def annualized_volatility(returns: pd.Series) -> float:
-    if returns.empty:
+    clean = _clean_returns(returns)
+    if len(clean) < 2:
         return 0.0
-    return float(returns.std(ddof=1) * np.sqrt(TRADING_DAYS))
+    return float(clean.std(ddof=1) * np.sqrt(TRADING_DAYS))
 
 
 def sharpe_ratio(returns: pd.Series, risk_free_annual: float = 0.02) -> float:
-    if returns.empty:
+    clean = _clean_returns(returns)
+    if len(clean) < 2 or not np.isfinite(risk_free_annual):
         return 0.0
     daily_rf = risk_free_annual / TRADING_DAYS
-    excess = returns - daily_rf
-    vol = excess.std(ddof=1)
-    if np.isnan(vol) or abs(vol) < 1e-12:
+    excess = clean - daily_rf
+    vol = float(excess.std(ddof=1))
+    if not np.isfinite(vol) or abs(vol) < 1e-12:
         return 0.0
     return float((excess.mean() / vol) * np.sqrt(TRADING_DAYS))
 
 
 def sortino_ratio(returns: pd.Series, risk_free_annual: float = 0.02) -> float:
-    if returns.empty:
+    clean = _clean_returns(returns)
+    if clean.empty or not np.isfinite(risk_free_annual):
         return 0.0
     daily_rf = risk_free_annual / TRADING_DAYS
-    excess = returns - daily_rf
-    downside = excess[excess < 0]
-    downside_std = downside.std(ddof=1)
-    if np.isnan(downside_std) or abs(downside_std) < 1e-12:
+    excess = clean - daily_rf
+    downside = np.minimum(0.0, excess.to_numpy(dtype=float))
+    downside_dev = float(np.sqrt(np.mean(downside ** 2)))
+    if not np.isfinite(downside_dev) or downside_dev < 1e-12:
         return 0.0
-    return float((excess.mean() / downside_std) * np.sqrt(TRADING_DAYS))
+    return float((excess.mean() / downside_dev) * np.sqrt(TRADING_DAYS))
 
 
 def max_drawdown(returns: pd.Series) -> float:
-    if returns.empty:
+    clean = _clean_returns(returns)
+    if clean.empty:
         return 0.0
-    wealth = (1.0 + returns).cumprod()
-    running_peak = wealth.cummax()
+    wealth = (1.0 + clean).clip(lower=0.0).cumprod()
+    running_peak = np.maximum(1.0, wealth.cummax())
     drawdown = wealth / running_peak - 1.0
-    return float(drawdown.min())
+    return float(max(-1.0, drawdown.min()))
 
 
 def build_provider_risk_metrics(data_dir: Path, output_path: Path) -> pd.DataFrame:
