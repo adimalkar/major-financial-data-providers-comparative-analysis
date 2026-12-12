@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+import numpy as np
 import pandas as pd
 
+from .._dates import normalize_date_series
 from .metrics import (
     completeness_score,
     consistency_score,
@@ -31,7 +33,19 @@ def _load_provider_frames(data_dir: Path) -> Dict[str, pd.DataFrame]:
 
 
 def _provider_date_columns(frames: Dict[str, pd.DataFrame]) -> Dict[str, str | None]:
-    return {provider: _find_column_case_insensitive(df, "date") for provider, df in frames.items()}
+    req_keys = _required_and_keys()
+    date_cols: Dict[str, str | None] = {}
+    for provider, df in frames.items():
+        candidates = ["date", "datadate"]
+        if provider in req_keys and req_keys[provider][0]:
+            candidates.insert(0, req_keys[provider][0][0])
+        matched = None
+        for cand in candidates:
+            matched = _find_column_case_insensitive(df, cand)
+            if matched is not None:
+                break
+        date_cols[provider] = matched
+    return date_cols
 
 
 def _compute_timeliness(frames: Dict[str, pd.DataFrame]) -> Dict[str, float]:
@@ -39,11 +53,17 @@ def _compute_timeliness(frames: Dict[str, pd.DataFrame]) -> Dict[str, float]:
     provider_max_dates: Dict[str, pd.Timestamp | None] = {}
     for provider, df in frames.items():
         date_col = date_cols.get(provider)
-        if not date_col:
+        if not date_col or df.empty:
             provider_max_dates[provider] = None
             continue
-        series = pd.to_datetime(df[date_col], errors="coerce", utc=True).dt.tz_localize(None)
-        provider_max_dates[provider] = series.max() if not series.dropna().empty else None
+        series = normalize_date_series(df[date_col])
+        value_cols = [c for c in df.columns if c != date_col]
+        if value_cols:
+            # Exclude placeholder rows that carry a date without any non-date observations.
+            has_observation = df[value_cols].notna().any(axis=1)
+            series = series.where(has_observation)
+        valid = series.dropna()
+        provider_max_dates[provider] = valid.max() if not valid.empty else None
 
     global_max = max([d for d in provider_max_dates.values() if d is not None], default=None)
     return {p: timeliness_score(d, global_max) for p, d in provider_max_dates.items()}
@@ -58,8 +78,8 @@ def _compute_consistency(data_dir: Path) -> Dict[str, float]:
     score_yahoo = consistency_score(
         pd.concat(
             [
-                comp.get("Yahoo_vs_CRSP_Diff", pd.Series(dtype=float)).abs(),
-                comp.get("Yahoo_vs_Comp_Diff", pd.Series(dtype=float)).abs(),
+                comp.get("Yahoo_vs_CRSP_Diff", pd.Series(dtype=float)),
+                comp.get("Yahoo_vs_Comp_Diff", pd.Series(dtype=float)),
             ],
             ignore_index=True,
         )
@@ -67,8 +87,8 @@ def _compute_consistency(data_dir: Path) -> Dict[str, float]:
     score_crsp = consistency_score(
         pd.concat(
             [
-                comp.get("Yahoo_vs_CRSP_Diff", pd.Series(dtype=float)).abs(),
-                comp.get("CRSP_vs_Comp_Diff", pd.Series(dtype=float)).abs(),
+                comp.get("Yahoo_vs_CRSP_Diff", pd.Series(dtype=float)),
+                comp.get("CRSP_vs_Comp_Diff", pd.Series(dtype=float)),
             ],
             ignore_index=True,
         )
@@ -76,8 +96,8 @@ def _compute_consistency(data_dir: Path) -> Dict[str, float]:
     score_comp = consistency_score(
         pd.concat(
             [
-                comp.get("Yahoo_vs_Comp_Diff", pd.Series(dtype=float)).abs(),
-                comp.get("CRSP_vs_Comp_Diff", pd.Series(dtype=float)).abs(),
+                comp.get("Yahoo_vs_Comp_Diff", pd.Series(dtype=float)),
+                comp.get("CRSP_vs_Comp_Diff", pd.Series(dtype=float)),
             ],
             ignore_index=True,
         )
@@ -96,7 +116,7 @@ def _compute_integrity(data_dir: Path, frames: Dict[str, pd.DataFrame]) -> Dict[
         y_meta = pd.read_csv(y_meta_path)
         div_col = _find_column_case_insensitive(y_meta, "dividends")
         split_col = _find_column_case_insensitive(y_meta, "stock splits")
-        if div_col and split_col:
+        if not y_meta.empty and div_col and split_col:
             any_event = ((pd.to_numeric(y_meta[div_col], errors="coerce").fillna(0) != 0) |
                          (pd.to_numeric(y_meta[split_col], errors="coerce").fillna(0) != 0))
             yahoo_ratio = float(any_event.mean())
@@ -158,6 +178,12 @@ def build_data_quality_scorecard(
     weights: Dict[str, float] = config["weights"]
     thresholds: Dict[str, float] = config["thresholds"]
 
+    if any(float(w) < 0 or not np.isfinite(float(w)) for w in weights.values()):
+        raise ValueError("Scorecard weights must be finite and non-negative.")
+    total_weight = sum(float(w) for w in weights.values())
+    if total_weight <= 0:
+        raise ValueError("Scorecard weights must sum to a positive value.")
+
     frames = _load_provider_frames(data_dir)
     per_provider = _metric_scores(frames, data_dir)
 
@@ -166,12 +192,14 @@ def build_data_quality_scorecard(
         weighted_score = 0.0
         for metric, weight in weights.items():
             weighted_score += float(metric_map.get(metric, 0.0)) * float(weight)
+        weighted_score /= total_weight
         row = {"provider": provider, **metric_map, "weighted_score": round(weighted_score, 2)}
         row.update(evaluate_thresholds(metric_map, thresholds))
         rows.append(row)
 
     scorecard = pd.DataFrame(rows).sort_values("weighted_score", ascending=False).reset_index(drop=True)
     output_csv_path.parent.mkdir(parents=True, exist_ok=True)
+    output_md_path.parent.mkdir(parents=True, exist_ok=True)
     scorecard.to_csv(output_csv_path, index=False)
     output_md_path.write_text(scorecard.to_markdown(index=False), encoding="utf-8")
     return scorecard

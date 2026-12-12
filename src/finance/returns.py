@@ -5,30 +5,66 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict
 
+import numpy as np
 import pandas as pd
+
+from .._dates import normalize_date_series
 
 
 def _to_datetime(series: pd.Series) -> pd.Series:
-    return pd.to_datetime(series, errors="coerce", utc=True).dt.tz_localize(None)
+    return normalize_date_series(series)
 
 
 def _normalize_returns(series: pd.Series) -> pd.Series:
-    vals = pd.to_numeric(series, errors="coerce")
+    vals = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan)
     # If values are likely in percent units, scale to decimal.
     if vals.abs().median(skipna=True) > 1:
         vals = vals / 100.0
     return vals
 
 
+def _clean_return_series(series: pd.Series) -> pd.Series:
+    clean = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    clean = clean[clean.index.notna()].dropna()
+    if clean.index.has_duplicates:
+        clean = clean.groupby(level=0).mean()
+    return clean.sort_index()
+
+
 def _build_compustat_returns(df: pd.DataFrame) -> pd.Series:
     work = df.copy()
     work["datadate"] = _to_datetime(work["datadate"])
     work["prccd"] = pd.to_numeric(work["prccd"], errors="coerce")
-    work = work.dropna(subset=["datadate", "prccd"]).sort_values("datadate")
+    work = work.dropna(subset=["datadate", "prccd"])
+    work = work[work["prccd"] > 0].sort_values("datadate")
     if work.empty:
         return pd.Series(dtype=float)
-    daily = work.groupby("datadate", as_index=True)["prccd"].mean()
-    return daily.pct_change().dropna()
+
+    adj_price = work["prccd"].astype(float)
+    if "ajexdi" in work.columns:
+        ajexdi = pd.to_numeric(work["ajexdi"], errors="coerce")
+        valid_adj = ajexdi.where(ajexdi > 0, 1.0).fillna(1.0)
+        adj_price = adj_price / valid_adj
+    if "trfd" in work.columns:
+        trfd = pd.to_numeric(work["trfd"], errors="coerce")
+        valid_trfd = trfd.where(trfd > 0, 1.0).fillna(1.0)
+        adj_price = adj_price * valid_trfd
+    work["adj_price"] = adj_price
+
+    id_col = "gvkey" if "gvkey" in work.columns else ("tic" if "tic" in work.columns else None)
+    if id_col is not None:
+        per_sec = (
+            work.groupby([id_col, "datadate"], as_index=False)["adj_price"]
+            .mean()
+            .sort_values([id_col, "datadate"])
+        )
+        per_sec["ret"] = per_sec.groupby(id_col)["adj_price"].pct_change()
+        daily_ret = per_sec.groupby("datadate", as_index=True)["ret"].mean()
+    else:
+        daily = work.groupby("datadate", as_index=True)["adj_price"].mean()
+        daily_ret = daily.pct_change()
+
+    return _clean_return_series(daily_ret)
 
 
 def load_provider_return_series(data_dir: Path) -> Dict[str, pd.Series]:
@@ -44,11 +80,17 @@ def load_provider_return_series(data_dir: Path) -> Dict[str, pd.Series]:
     p = _build_compustat_returns(comp)
     p.name = "Compustat"
 
-    series_map = {"Yahoo": y.dropna().sort_index(), "CRSP": c.dropna().sort_index(), "Compustat": p.dropna().sort_index()}
+    series_map = {
+        "Yahoo": _clean_return_series(y).rename("Yahoo"),
+        "CRSP": _clean_return_series(c).rename("CRSP"),
+        "Compustat": _clean_return_series(p).rename("Compustat"),
+    }
     return series_map
 
 
 def build_market_proxy(provider_returns: Dict[str, pd.Series]) -> pd.Series:
-    aligned = pd.concat(provider_returns.values(), axis=1, join="outer")
-    aligned.columns = list(provider_returns.keys())
+    if not provider_returns:
+        return pd.Series(dtype=float, name="market_proxy")
+    cleaned = [_clean_return_series(s).rename(name) for name, s in provider_returns.items()]
+    aligned = pd.concat(cleaned, axis=1, join="outer")
     return aligned.mean(axis=1, skipna=True).dropna().rename("market_proxy")

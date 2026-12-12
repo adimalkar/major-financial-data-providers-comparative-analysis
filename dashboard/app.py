@@ -123,6 +123,9 @@ def style_fig(fig: go.Figure, title: str) -> go.Figure:
 
 
 def kpi_cards(df_reco: pd.DataFrame, use_case: str) -> None:
+    if df_reco.empty:
+        st.warning("No provider records available for the selected filters.")
+        return
     score_col = f"{use_case}_score"
     top_row = df_reco.sort_values(score_col, ascending=False).iloc[0]
     median_use_case_score = df_reco[score_col].median()
@@ -226,14 +229,16 @@ def render_finance(data: dict[str, pd.DataFrame], providers: list[str]) -> None:
 
     c1, c2 = st.columns(2)
     with c1:
+        plot_df = merged.copy()
+        plot_df["sharpe_bubble_size"] = plot_df["sharpe_ratio"].fillna(0.0).clip(lower=0.05)
         fig_rr = px.scatter(
-            merged,
+            plot_df,
             x="annualized_volatility",
             y="annualized_return",
             color="provider",
             color_discrete_map=PROVIDER_COLORS,
-            size="sharpe_ratio",
-            hover_data=["max_drawdown", "sortino_ratio", "r_squared"],
+            size="sharpe_bubble_size",
+            hover_data=["sharpe_ratio", "max_drawdown", "sortino_ratio", "r_squared"],
             size_max=36,
         )
         fig_rr = style_fig(fig_rr, "Risk-Return Positioning (Bubble Size = Sharpe)")
@@ -321,6 +326,9 @@ def render_recommendation(data: dict[str, pd.DataFrame], providers: list[str]) -
     st.subheader("Recommendation Matrix")
     reco = provider_filter(data["recommendation"], providers)
     score_cols = [c for c in reco.columns if c.endswith("_score")]
+    if reco.empty or not score_cols:
+        st.warning("No recommendation scores available for the selected providers.")
+        return
 
     heatmap_df = reco.set_index("provider")[score_cols]
     fig_heat = px.imshow(

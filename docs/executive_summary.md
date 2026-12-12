@@ -4,11 +4,11 @@
 Evaluate Yahoo, CRSP, and Compustat for analyst use cases using a weighted data-quality framework plus risk and factor diagnostics.
 
 ## Key Findings
-- Highest overall data-quality score: **CRSP**
+- Highest overall data-quality score: **Compustat**
 - Strongest risk-adjusted return (Sharpe): **Yahoo**
-- Best for research prototyping: **Yahoo**
-- Best for institutional backtesting: **CRSP**
-- Best for corporate actions research: **CRSP**
+- Best for research prototyping: **Compustat**
+- Best for institutional backtesting: **Compustat**
+- Best for corporate actions research: **Compustat**
 
 ## Recommendation by Use Case
 - Use a **tiered provider strategy**: keep lower-friction sources for ideation, and use institution-grade sources for production-sensitive analytics.
