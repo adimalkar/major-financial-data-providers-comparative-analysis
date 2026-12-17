@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pandas as pd
 
+from src._markdown import dataframe_to_markdown
 from src.data_quality import build_data_quality_scorecard
 from src.finance import (
     build_factor_exposure_summary,
@@ -35,7 +37,9 @@ def _build_recommendation_matrix(
         0.45 * merged["weighted_score"] + 30 * merged["sharpe_ratio"] + 25 * merged["r_squared"]
     )
     merged["institutional_backtesting_score"] = (
-        0.55 * merged["weighted_score"] + 35 * merged["sharpe_ratio"] - 15 * merged["max_drawdown"]
+        0.55 * merged["weighted_score"]
+        + 35 * merged["sharpe_ratio"]
+        - 15 * merged["max_drawdown"].abs()
     )
     merged["corporate_actions_research_score"] = 0.70 * merged["weighted_score"] + 20 * merged["r_squared"]
     merged["education_demo_score"] = 0.35 * merged["weighted_score"] + 10 * merged["sharpe_ratio"] + 25
@@ -47,7 +51,7 @@ def _build_recommendation_matrix(
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     output_md.parent.mkdir(parents=True, exist_ok=True)
     merged.to_csv(output_csv, index=False)
-    output_md.write_text(merged.to_markdown(index=False), encoding="utf-8")
+    output_md.write_text(dataframe_to_markdown(merged), encoding="utf-8")
     return merged
 
 
@@ -88,8 +92,6 @@ Evaluate Yahoo, CRSP, and Compustat for analyst use cases using a weighted data-
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(text, encoding="utf-8")
 
-
-import logging
 
 # Configure basic logging
 logging.basicConfig(

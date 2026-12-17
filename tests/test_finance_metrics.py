@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src._dates import normalize_date_series
 from src.finance.factor_model import _ols_alpha_beta
 from src.finance.returns import _build_compustat_returns, _to_datetime, build_market_proxy
 from src.finance.risk_metrics import (
@@ -96,6 +97,31 @@ def test_timezone_date_normalization_aligns_providers():
     assert list(proxy.values) == pytest.approx([0.01, 0.03])
     assert build_market_proxy({}).empty
 
+    # Mixed date-string formats in a single Series must not coerce to NaT.
+    mixed = normalize_date_series(
+        pd.Series(["2024-01-02 00:00:00-05:00", "2024-01-03"])
+    )
+    assert list(mixed) == [pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03")]
+    mixed_rev = normalize_date_series(
+        pd.Series(["2024-01-02", "2024-01-03 00:00:00-05:00"])
+    )
+    assert list(mixed_rev) == [pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03")]
+
+    # Direct tz-aware DatetimeIndex inputs align with tz-naive DatetimeIndex inputs.
+    tz_series = pd.Series(
+        [0.01, 0.02, -0.01, 0.03, 0.01],
+        index=pd.date_range("2024-01-01", periods=5, freq="D", tz="America/New_York"),
+    )
+    naive_series = pd.Series(
+        [0.01, 0.02, -0.01, 0.03, 0.01],
+        index=pd.date_range("2024-01-01", periods=5, freq="D"),
+    )
+    proxy_mixed_tz = build_market_proxy({"A": tz_series, "B": naive_series})
+    assert len(proxy_mixed_tz) == 5
+    fit = _ols_alpha_beta(tz_series, naive_series)
+    assert fit["beta"] == pytest.approx(1.0)
+    assert fit["r_squared"] == pytest.approx(1.0)
+
 
 def test_compustat_returns_adjusts_splits_and_ignores_bad_prices():
     df = pd.DataFrame(
@@ -110,6 +136,19 @@ def test_compustat_returns_adjusts_splits_and_ignores_bad_prices():
     ret = _build_compustat_returns(df)
     assert len(ret) == 1
     assert ret.iloc[0] == pytest.approx(0.0)
+
+    df_inf = pd.DataFrame(
+        {
+            "gvkey": ["001", "001"],
+            "datadate": ["2020-08-28", "2020-08-31"],
+            "prccd": [100.0, 110.0],
+            "ajexdi": [np.inf, 1.0],
+            "trfd": [1.0, np.inf],
+        }
+    )
+    ret_inf = _build_compustat_returns(df_inf)
+    assert len(ret_inf) == 1
+    assert ret_inf.iloc[0] == pytest.approx(0.10)
 
 
 def test_ols_alpha_beta_degenerate_and_duplicate_inputs():

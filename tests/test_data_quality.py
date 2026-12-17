@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 import yaml
 
+from src._markdown import dataframe_to_markdown
 from src.data_quality.metrics import (
     clamp_0_100,
     completeness_score,
@@ -12,7 +13,7 @@ from src.data_quality.metrics import (
     timeliness_score,
     uniqueness_score,
 )
-from src.data_quality.rules import evaluate_thresholds
+from src.data_quality.rules import evaluate_thresholds, load_quality_config
 from src.data_quality.scorecard import build_data_quality_scorecard
 
 
@@ -56,6 +57,8 @@ def test_timeliness_score_handles_nat_and_timezones():
 
 def test_clamp_and_consistency_and_thresholds_edge_cases():
     assert clamp_0_100(float("nan")) == 0.0
+    assert clamp_0_100(float("inf")) == 0.0
+    assert clamp_0_100(float("-inf")) == 0.0
     assert clamp_0_100(-10.0) == 0.0
     assert clamp_0_100(150.0) == 100.0
 
@@ -163,3 +166,44 @@ def test_build_data_quality_scorecard(tmp_path: Path):
     assert {"provider", "weighted_score"}.issubset(scorecard.columns)
     comp = scorecard[scorecard["provider"] == "Compustat"].iloc[0]
     assert comp["timeliness_reliability"] == 100.0
+    md_text = (tmp_path / "dq.md").read_text(encoding="utf-8")
+    assert "| provider" in md_text
+    assert "Compustat" in md_text
+
+
+def test_config_and_weight_validation_and_markdown_helper(tmp_path: Path):
+    null_weights_cfg = tmp_path / "null_weights.yaml"
+    null_weights_cfg.write_text("weights: null\nthresholds: {}\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_quality_config(null_weights_cfg)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    pd.DataFrame(
+        {"Date": ["2024-01-02"], "total_value": [100.0], "returns": [0.0], "cumulative_returns": [1.0]}
+    ).to_csv(data_dir / "yahoo_portfolio_history.csv", index=False)
+    pd.DataFrame(
+        {"date": ["2024-01-02"], "permno": [1], "ticker": ["AAPL"], "prc": [100.0], "ret": [0.0]}
+    ).to_csv(data_dir / "crsp_daily_data.csv", index=False)
+    pd.DataFrame(
+        {"datadate": ["2024-01-02"], "gvkey": [1], "tic": ["AAPL"], "prccd": [100.0]}
+    ).to_csv(data_dir / "compustat_daily_prices.csv", index=False)
+
+    bool_weight_cfg = tmp_path / "bool_weight.yaml"
+    bool_weight_cfg.write_text(
+        yaml.safe_dump({"weights": {"coverage_availability": True}, "thresholds": {}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        build_data_quality_scorecard(
+            data_dir=data_dir,
+            config_path=bool_weight_cfg,
+            output_csv_path=tmp_path / "dq.csv",
+            output_md_path=tmp_path / "dq.md",
+        )
+
+    assert dataframe_to_markdown(pd.DataFrame()) == ""
+    sample = pd.DataFrame({"name": ["a|b", None], "score": [12.5, np.nan]})
+    md = dataframe_to_markdown(sample)
+    assert "a\\|b" in md
+    assert "12.5" in md

@@ -12,7 +12,11 @@ import yaml
 def load_quality_config(config_path: Path) -> Dict:
     with config_path.open("r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
-    if not isinstance(config, dict) or "weights" not in config or "thresholds" not in config:
+    if (
+        not isinstance(config, dict)
+        or not isinstance(config.get("weights"), dict)
+        or not isinstance(config.get("thresholds"), dict)
+    ):
         raise ValueError(f"Invalid quality config structure in {config_path}")
     return config
 

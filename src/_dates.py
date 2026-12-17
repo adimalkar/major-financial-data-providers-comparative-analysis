@@ -46,7 +46,7 @@ def normalize_date_series(series: pd.Series) -> pd.Series:
         cleaned = series.astype("string").str.strip().str.replace(
             _TZ_SUFFIX_RE, r"\1", regex=True
         )
-        return pd.to_datetime(cleaned, errors="coerce").dt.normalize()
+        return pd.to_datetime(cleaned, format="mixed", errors="coerce").dt.normalize()
 
     parsed = series.map(normalize_timestamp)
     return pd.to_datetime(parsed, errors="coerce").dt.normalize()
