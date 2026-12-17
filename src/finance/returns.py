@@ -26,6 +26,9 @@ def _normalize_returns(series: pd.Series) -> pd.Series:
 def _clean_return_series(series: pd.Series) -> pd.Series:
     clean = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan)
     clean = clean[clean.index.notna()].dropna()
+    if isinstance(clean.index, pd.DatetimeIndex) and clean.index.tz is not None:
+        clean = clean.copy()
+        clean.index = clean.index.tz_localize(None).normalize()
     if clean.index.has_duplicates:
         clean = clean.groupby(level=0).mean()
     return clean.sort_index()
@@ -36,18 +39,18 @@ def _build_compustat_returns(df: pd.DataFrame) -> pd.Series:
     work["datadate"] = _to_datetime(work["datadate"])
     work["prccd"] = pd.to_numeric(work["prccd"], errors="coerce")
     work = work.dropna(subset=["datadate", "prccd"])
-    work = work[work["prccd"] > 0].sort_values("datadate")
+    work = work[np.isfinite(work["prccd"]) & (work["prccd"] > 0)].sort_values("datadate")
     if work.empty:
         return pd.Series(dtype=float)
 
     adj_price = work["prccd"].astype(float)
     if "ajexdi" in work.columns:
         ajexdi = pd.to_numeric(work["ajexdi"], errors="coerce")
-        valid_adj = ajexdi.where(ajexdi > 0, 1.0).fillna(1.0)
+        valid_adj = ajexdi.where(np.isfinite(ajexdi) & (ajexdi > 0), 1.0)
         adj_price = adj_price / valid_adj
     if "trfd" in work.columns:
         trfd = pd.to_numeric(work["trfd"], errors="coerce")
-        valid_trfd = trfd.where(trfd > 0, 1.0).fillna(1.0)
+        valid_trfd = trfd.where(np.isfinite(trfd) & (trfd > 0), 1.0)
         adj_price = adj_price * valid_trfd
     work["adj_price"] = adj_price
 

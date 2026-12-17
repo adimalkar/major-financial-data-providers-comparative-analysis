@@ -21,7 +21,10 @@ class MetricResult:
 def clamp_0_100(value: float) -> float:
     if value is None or pd.isna(value):
         return 0.0
-    return float(max(0.0, min(100.0, float(value))))
+    numeric = float(value)
+    if not np.isfinite(numeric):
+        return 0.0
+    return float(max(0.0, min(100.0, numeric)))
 
 
 def completeness_score(df: pd.DataFrame, required_columns: Iterable[str]) -> float:

@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .._dates import normalize_date_series
+from .._markdown import dataframe_to_markdown
 from .metrics import (
     completeness_score,
     consistency_score,
@@ -178,9 +179,18 @@ def build_data_quality_scorecard(
     weights: Dict[str, float] = config["weights"]
     thresholds: Dict[str, float] = config["thresholds"]
 
-    if any(float(w) < 0 or not np.isfinite(float(w)) for w in weights.values()):
-        raise ValueError("Scorecard weights must be finite and non-negative.")
-    total_weight = sum(float(w) for w in weights.values())
+    validated_weights: Dict[str, float] = {}
+    for metric, raw_weight in weights.items():
+        if isinstance(raw_weight, bool):
+            raise ValueError(f"Scorecard weight for {metric!r} must be numeric, not bool.")
+        try:
+            weight_val = float(raw_weight)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Scorecard weight for {metric!r} must be numeric.") from exc
+        if weight_val < 0 or not np.isfinite(weight_val):
+            raise ValueError("Scorecard weights must be finite and non-negative.")
+        validated_weights[metric] = weight_val
+    total_weight = sum(validated_weights.values())
     if total_weight <= 0:
         raise ValueError("Scorecard weights must sum to a positive value.")
 
@@ -190,8 +200,8 @@ def build_data_quality_scorecard(
     rows = []
     for provider, metric_map in per_provider.items():
         weighted_score = 0.0
-        for metric, weight in weights.items():
-            weighted_score += float(metric_map.get(metric, 0.0)) * float(weight)
+        for metric, weight in validated_weights.items():
+            weighted_score += float(metric_map.get(metric, 0.0)) * weight
         weighted_score /= total_weight
         row = {"provider": provider, **metric_map, "weighted_score": round(weighted_score, 2)}
         row.update(evaluate_thresholds(metric_map, thresholds))
@@ -201,5 +211,5 @@ def build_data_quality_scorecard(
     output_csv_path.parent.mkdir(parents=True, exist_ok=True)
     output_md_path.parent.mkdir(parents=True, exist_ok=True)
     scorecard.to_csv(output_csv_path, index=False)
-    output_md_path.write_text(scorecard.to_markdown(index=False), encoding="utf-8")
+    output_md_path.write_text(dataframe_to_markdown(scorecard), encoding="utf-8")
     return scorecard
