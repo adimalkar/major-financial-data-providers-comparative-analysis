@@ -49,6 +49,11 @@ def _provider_date_columns(frames: Dict[str, pd.DataFrame]) -> Dict[str, str | N
     return date_cols
 
 
+_IDENTIFIER_COLUMNS = frozenset(
+    {"gvkey", "tic", "permno", "permco", "cusip", "ticker", "comnam"}
+)
+
+
 def _compute_timeliness(frames: Dict[str, pd.DataFrame]) -> Dict[str, float]:
     date_cols = _provider_date_columns(frames)
     provider_max_dates: Dict[str, pd.Timestamp | None] = {}
@@ -58,9 +63,13 @@ def _compute_timeliness(frames: Dict[str, pd.DataFrame]) -> Dict[str, float]:
             provider_max_dates[provider] = None
             continue
         series = normalize_date_series(df[date_col])
-        value_cols = [c for c in df.columns if c != date_col]
+        non_date_cols = [c for c in df.columns if c != date_col]
+        observation_cols = [
+            c for c in non_date_cols if c.lower() not in _IDENTIFIER_COLUMNS
+        ]
+        value_cols = observation_cols if observation_cols else non_date_cols
         if value_cols:
-            # Exclude placeholder rows that carry a date without any non-date observations.
+            # Exclude placeholder rows that carry only date/identifier fields without observations.
             has_observation = df[value_cols].notna().any(axis=1)
             series = series.where(has_observation)
         valid = series.dropna()
@@ -70,39 +79,34 @@ def _compute_timeliness(frames: Dict[str, pd.DataFrame]) -> Dict[str, float]:
     return {p: timeliness_score(d, global_max) for p, d in provider_max_dates.items()}
 
 
+def _pairwise_abs_pct_diff(
+    comp: pd.DataFrame,
+    left_col: str,
+    right_col: str,
+    fallback_diff_col: str,
+) -> pd.Series:
+    if left_col in comp.columns and right_col in comp.columns:
+        left = pd.to_numeric(comp[left_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        right = pd.to_numeric(comp[right_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        denom = (left.abs() + right.abs()) / 2.0
+        valid_denom = denom.where(denom > 0)
+        return ((left - right).abs() / valid_denom) * 100.0
+    return pd.to_numeric(comp.get(fallback_diff_col, pd.Series(dtype=float)), errors="coerce")
+
+
 def _compute_consistency(data_dir: Path) -> Dict[str, float]:
     comparison_path = data_dir / "price_comparison_analysis.csv"
     if not comparison_path.exists():
         return {"Yahoo": 0.0, "CRSP": 0.0, "Compustat": 0.0}
 
     comp = pd.read_csv(comparison_path)
-    score_yahoo = consistency_score(
-        pd.concat(
-            [
-                comp.get("Yahoo_vs_CRSP_Diff", pd.Series(dtype=float)),
-                comp.get("Yahoo_vs_Comp_Diff", pd.Series(dtype=float)),
-            ],
-            ignore_index=True,
-        )
-    )
-    score_crsp = consistency_score(
-        pd.concat(
-            [
-                comp.get("Yahoo_vs_CRSP_Diff", pd.Series(dtype=float)),
-                comp.get("CRSP_vs_Comp_Diff", pd.Series(dtype=float)),
-            ],
-            ignore_index=True,
-        )
-    )
-    score_comp = consistency_score(
-        pd.concat(
-            [
-                comp.get("Yahoo_vs_Comp_Diff", pd.Series(dtype=float)),
-                comp.get("CRSP_vs_Comp_Diff", pd.Series(dtype=float)),
-            ],
-            ignore_index=True,
-        )
-    )
+    y_vs_c = _pairwise_abs_pct_diff(comp, "Yahoo_Close", "CRSP_Close", "Yahoo_vs_CRSP_Diff")
+    y_vs_p = _pairwise_abs_pct_diff(comp, "Yahoo_Close", "Compustat_Close", "Yahoo_vs_Comp_Diff")
+    c_vs_p = _pairwise_abs_pct_diff(comp, "CRSP_Close", "Compustat_Close", "CRSP_vs_Comp_Diff")
+
+    score_yahoo = consistency_score(pd.concat([y_vs_c, y_vs_p], ignore_index=True))
+    score_crsp = consistency_score(pd.concat([y_vs_c, c_vs_p], ignore_index=True))
+    score_comp = consistency_score(pd.concat([y_vs_p, c_vs_p], ignore_index=True))
     return {"Yahoo": score_yahoo, "CRSP": score_crsp, "Compustat": score_comp}
 
 
