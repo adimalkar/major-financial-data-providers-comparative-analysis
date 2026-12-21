@@ -14,7 +14,11 @@ from src.data_quality.metrics import (
     uniqueness_score,
 )
 from src.data_quality.rules import evaluate_thresholds, load_quality_config
-from src.data_quality.scorecard import build_data_quality_scorecard
+from src.data_quality.scorecard import (
+    _compute_consistency,
+    _compute_timeliness,
+    build_data_quality_scorecard,
+)
 
 
 def test_completeness_score_simple_case():
@@ -134,9 +138,13 @@ def test_scorecard_recognizes_datadate_and_validates_weights(tmp_path: Path):
         output_md_path=tmp_path / "md" / "dq.md",
     )
     comp_row = sc[sc["provider"] == "Compustat"].iloc[0]
+    crsp_row = sc[sc["provider"] == "CRSP"].iloc[0]
     yahoo_row = sc[sc["provider"] == "Yahoo"].iloc[0]
     assert comp_row["timeliness_reliability"] == 100.0
     assert comp_row["timeliness_reliability_status"] == "pass"
+    # Compustat's 2025-12-15 row only has identifier columns; lag must anchor at 2025-12-09.
+    assert crsp_row["timeliness_reliability"] == pytest.approx(100.0 * (1.0 - 343.0 / 365.0))
+    assert yahoo_row["timeliness_reliability"] == pytest.approx(100.0 * (1.0 - 344.0 / 365.0))
     assert yahoo_row["corporate_actions_integrity"] == 0.0
     assert 0.0 <= comp_row["weighted_score"] <= 100.0
 
@@ -165,7 +173,14 @@ def test_build_data_quality_scorecard(tmp_path: Path):
     assert not scorecard.empty
     assert {"provider", "weighted_score"}.issubset(scorecard.columns)
     comp = scorecard[scorecard["provider"] == "Compustat"].iloc[0]
+    crsp = scorecard[scorecard["provider"] == "CRSP"].iloc[0]
+    yahoo = scorecard[scorecard["provider"] == "Yahoo"].iloc[0]
     assert comp["timeliness_reliability"] == 100.0
+    assert crsp["timeliness_reliability"] == pytest.approx(100.0 * (1.0 - 343.0 / 365.0))
+    assert yahoo["timeliness_reliability"] == pytest.approx(100.0 * (1.0 - 344.0 / 365.0))
+    assert yahoo["cross_source_consistency"] > 95.0
+    assert crsp["cross_source_consistency"] > 97.0
+    assert comp["cross_source_consistency"] > 97.0
     md_text = (tmp_path / "dq.md").read_text(encoding="utf-8")
     assert "| provider" in md_text
     assert "Compustat" in md_text
@@ -207,3 +222,91 @@ def test_config_and_weight_validation_and_markdown_helper(tmp_path: Path):
     md = dataframe_to_markdown(sample)
     assert "a\\|b" in md
     assert "12.5" in md
+
+
+def test_compute_consistency_uses_relative_percent_diff(tmp_path: Path):
+    # Identical $1.00 gap on $1000 prices is 0.1% (high score), not 1.0%.
+    high_dir = tmp_path / "high"
+    high_dir.mkdir()
+    pd.DataFrame(
+        {
+            "Yahoo_Close": [999.5, 0.0, np.inf],
+            "CRSP_Close": [1000.5, 0.0, 100.0],
+            "Compustat_Close": [1000.5, 0.0, 100.0],
+            "Yahoo_vs_CRSP_Diff": [1.0, 0.0, 0.0],
+            "Yahoo_vs_Comp_Diff": [1.0, 0.0, 0.0],
+            "CRSP_vs_Comp_Diff": [0.0, 0.0, 0.0],
+        }
+    ).to_csv(high_dir / "price_comparison_analysis.csv", index=False)
+    high_scores = _compute_consistency(high_dir)
+    assert high_scores["Yahoo"] == pytest.approx(99.0)
+    # Valid pairs for CRSP/Compustat are [0.1, 0.0, 0.0] (median 0.0 -> 100.0).
+    assert high_scores["CRSP"] == pytest.approx(100.0)
+    assert high_scores["Compustat"] == pytest.approx(100.0)
+
+    # Identical $1.00 gap on ~$10 prices is ~9.52% (low score), not 1.0%.
+    low_dir = tmp_path / "low"
+    low_dir.mkdir()
+    pd.DataFrame(
+        {
+            "Yahoo_Close": [10.0],
+            "CRSP_Close": [11.0],
+            "Compustat_Close": [11.0],
+            "Yahoo_vs_CRSP_Diff": [1.0],
+            "Yahoo_vs_Comp_Diff": [1.0],
+            "CRSP_vs_Comp_Diff": [0.0],
+        }
+    ).to_csv(low_dir / "price_comparison_analysis.csv", index=False)
+    low_scores = _compute_consistency(low_dir)
+    expected_pct = (1.0 / 10.5) * 100.0
+    assert low_scores["Yahoo"] == pytest.approx(100.0 * (1.0 - expected_pct / 10.0))
+    assert low_scores["CRSP"] == pytest.approx(100.0 * (1.0 - (expected_pct / 2.0) / 10.0))
+    assert low_scores["Compustat"] == pytest.approx(100.0 * (1.0 - (expected_pct / 2.0) / 10.0))
+
+    # Fallback to precomputed *_Diff columns when close-price columns are absent.
+    fallback_dir = tmp_path / "fallback"
+    fallback_dir.mkdir()
+    pd.DataFrame(
+        {
+            "Yahoo_vs_CRSP_Diff": [2.0],
+            "Yahoo_vs_Comp_Diff": [2.0],
+            "CRSP_vs_Comp_Diff": [0.0],
+        }
+    ).to_csv(fallback_dir / "price_comparison_analysis.csv", index=False)
+    fb_scores = _compute_consistency(fallback_dir)
+    assert fb_scores["Yahoo"] == pytest.approx(80.0)
+    assert fb_scores["CRSP"] == pytest.approx(90.0)
+    assert fb_scores["Compustat"] == pytest.approx(90.0)
+
+
+def test_compute_timeliness_excludes_identifier_only_placeholders():
+    frames = {
+        "Yahoo": pd.DataFrame({"Date": ["2025-12-08"], "total_value": [100.0]}),
+        "CRSP": pd.DataFrame(
+            {
+                "date": ["2025-12-09", "2025-12-20"],
+                "permno": [1, 2],
+                "ticker": ["A", "B"],
+                "prc": [50.0, np.nan],
+            }
+        ),
+        "Compustat": pd.DataFrame(
+            {
+                "datadate": ["2025-12-09", "2025-12-15"],
+                "gvkey": [100, 200],
+                "tic": ["A", "B"],
+                "prccd": [50.0, np.nan],
+            }
+        ),
+    }
+    scores = _compute_timeliness(frames)
+    assert scores["CRSP"] == 100.0
+    assert scores["Compustat"] == 100.0
+    assert scores["Yahoo"] == pytest.approx(100.0 * (1.0 - 1.0 / 365.0))
+
+    # Frames with only date + identifier columns still fall back cleanly instead of returning 0.0.
+    id_only = {
+        "CRSP": pd.DataFrame({"date": ["2025-12-09"], "permno": [1], "ticker": ["A"]}),
+        "Compustat": pd.DataFrame({"datadate": ["2025-12-09"], "gvkey": [100], "tic": ["A"]}),
+    }
+    assert _compute_timeliness(id_only) == {"CRSP": 100.0, "Compustat": 100.0}
