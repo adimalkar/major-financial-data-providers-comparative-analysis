@@ -72,6 +72,15 @@ def test_max_drawdown_initial_loss_and_wipeout():
     assert max_drawdown(pd.Series([-0.20])) == pytest.approx(-0.20)
     assert max_drawdown(pd.Series([-0.10, -0.10])) == pytest.approx(-0.19)
     assert max_drawdown(pd.Series([0.10, -1.0, 0.50])) == pytest.approx(-1.0)
+    assert max_drawdown(pd.Series([-1.5, 0.5])) == pytest.approx(-1.0)
+
+
+def test_max_drawdown_avoids_wealth_overflow():
+    # Previously cumprod() overflowed float64 (~1.8e308), making inf/inf NaN -> 0.0.
+    assert max_drawdown(pd.Series([1.0] * 1100 + [-0.5])) == pytest.approx(-0.5)
+    assert max_drawdown(pd.Series([2.0] * 700 + [-0.2])) == pytest.approx(-0.2)
+    assert max_drawdown(pd.Series([1.0] * 1100 + [-1.0])) == pytest.approx(-1.0)
+    assert max_drawdown(pd.Series([1.0] * 1100)) == pytest.approx(0.0)
 
 
 def test_timezone_date_normalization_aligns_providers():
@@ -106,6 +115,31 @@ def test_timezone_date_normalization_aligns_providers():
         pd.Series(["2024-01-02", "2024-01-03 00:00:00-05:00"])
     )
     assert list(mixed_rev) == [pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03")]
+
+    # Named UTC/GMT suffixes and mixed tz-aware/naive strings must yield tz-naive dates.
+    named_tz = normalize_date_series(
+        pd.Series(["2024-01-02 00:00:00 UTC", "2024-01-03 00:00:00 GMT"])
+    )
+    assert getattr(named_tz.dt, "tz", None) is None
+    assert list(named_tz) == [pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03")]
+
+    mixed_utc = normalize_date_series(
+        pd.Series(
+            [
+                "2024-01-02 00:00:00 UTC",
+                "2024-01-03",
+                "2024-01-04 00:00:00-05:00",
+                "2024-01-05 16:30:00 gmt",
+            ]
+        )
+    )
+    assert getattr(mixed_utc.dt, "tz", None) is None
+    assert list(mixed_utc) == [
+        pd.Timestamp("2024-01-02"),
+        pd.Timestamp("2024-01-03"),
+        pd.Timestamp("2024-01-04"),
+        pd.Timestamp("2024-01-05"),
+    ]
 
     # Direct tz-aware DatetimeIndex inputs align with tz-naive DatetimeIndex inputs.
     tz_series = pd.Series(

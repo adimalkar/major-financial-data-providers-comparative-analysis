@@ -26,7 +26,9 @@ def dataframe_to_markdown(df: pd.DataFrame) -> str:
         [_format_cell(val) for val in row]
         for row in df.itertuples(index=False, name=None)
     ]
-    is_numeric = [pd.api.types.is_numeric_dtype(df[col]) for col in df.columns]
+    is_numeric = [
+        pd.api.types.is_numeric_dtype(df.iloc[:, i]) for i in range(len(df.columns))
+    ]
     widths = [
         max([len(headers[i]), *(len(row[i]) for row in rows)], default=len(headers[i]))
         for i in range(len(headers))
