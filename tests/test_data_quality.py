@@ -223,6 +223,11 @@ def test_config_and_weight_validation_and_markdown_helper(tmp_path: Path):
     assert "a\\|b" in md
     assert "12.5" in md
 
+    dup_cols = pd.DataFrame([[1, "x"]], columns=["col", "col"])
+    dup_md = dataframe_to_markdown(dup_cols)
+    assert "|----:|:----|" in dup_md
+    assert "|   1 | x   |" in dup_md
+
 
 def test_compute_consistency_uses_relative_percent_diff(tmp_path: Path):
     # Identical $1.00 gap on $1000 prices is 0.1% (high score), not 1.0%.

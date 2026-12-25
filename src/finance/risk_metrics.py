@@ -71,9 +71,11 @@ def max_drawdown(returns: pd.Series) -> float:
     clean = _clean_returns(returns)
     if clean.empty:
         return 0.0
-    wealth = (1.0 + clean).clip(lower=0.0).cumprod()
-    running_peak = np.maximum(1.0, wealth.cummax())
-    drawdown = wealth / running_peak - 1.0
+    if (clean <= -1.0).any():
+        return -1.0
+    log_wealth = np.log1p(clean).cumsum()
+    log_peak = np.maximum(0.0, log_wealth.cummax())
+    drawdown = np.expm1(log_wealth - log_peak)
     return float(max(-1.0, drawdown.min()))
 
 
