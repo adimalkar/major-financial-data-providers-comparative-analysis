@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import Dict
 
@@ -29,9 +30,37 @@ def _clean_return_series(series: pd.Series) -> pd.Series:
     if isinstance(clean.index, pd.DatetimeIndex) and clean.index.tz is not None:
         clean = clean.copy()
         clean.index = clean.index.tz_localize(None).normalize()
+    elif (
+        clean.index.dtype == object
+        and len(clean.index) > 0
+        and all(isinstance(v, (pd.Timestamp, datetime)) for v in clean.index)
+        and any(getattr(v, "tzinfo", None) is not None for v in clean.index)
+    ):
+        clean = clean.copy()
+        clean.index = pd.DatetimeIndex(
+            [
+                pd.Timestamp(v).tz_localize(None).normalize()
+                if getattr(v, "tzinfo", None) is not None
+                else pd.Timestamp(v).normalize()
+                for v in clean.index
+            ]
+        )
     if clean.index.has_duplicates:
         clean = clean.groupby(level=0).mean()
     return clean.sort_index()
+
+
+def _clean_adjustment_factor(
+    work: pd.DataFrame, col: str, id_col: str | None
+) -> pd.Series:
+    raw = pd.to_numeric(work[col], errors="coerce")
+    valid = raw.where(np.isfinite(raw) & (raw > 0))
+    if id_col is not None:
+        valid = valid.groupby(work[id_col], sort=False).ffill()
+        valid = valid.groupby(work[id_col], sort=False).bfill()
+    else:
+        valid = valid.ffill().bfill()
+    return valid.fillna(1.0)
 
 
 def _build_compustat_returns(df: pd.DataFrame) -> pd.Series:
@@ -39,22 +68,23 @@ def _build_compustat_returns(df: pd.DataFrame) -> pd.Series:
     work["datadate"] = _to_datetime(work["datadate"])
     work["prccd"] = pd.to_numeric(work["prccd"], errors="coerce")
     work = work.dropna(subset=["datadate", "prccd"])
-    work = work[np.isfinite(work["prccd"]) & (work["prccd"] > 0)].sort_values("datadate")
+    work = work[np.isfinite(work["prccd"]) & (work["prccd"] > 0)]
     if work.empty:
         return pd.Series(dtype=float)
 
+    id_col = "gvkey" if "gvkey" in work.columns else ("tic" if "tic" in work.columns else None)
+    if id_col is not None:
+        work = work.sort_values([id_col, "datadate"])
+    else:
+        work = work.sort_values("datadate")
+
     adj_price = work["prccd"].astype(float)
     if "ajexdi" in work.columns:
-        ajexdi = pd.to_numeric(work["ajexdi"], errors="coerce")
-        valid_adj = ajexdi.where(np.isfinite(ajexdi) & (ajexdi > 0), 1.0)
-        adj_price = adj_price / valid_adj
+        adj_price = adj_price / _clean_adjustment_factor(work, "ajexdi", id_col)
     if "trfd" in work.columns:
-        trfd = pd.to_numeric(work["trfd"], errors="coerce")
-        valid_trfd = trfd.where(np.isfinite(trfd) & (trfd > 0), 1.0)
-        adj_price = adj_price * valid_trfd
+        adj_price = adj_price * _clean_adjustment_factor(work, "trfd", id_col)
     work["adj_price"] = adj_price
 
-    id_col = "gvkey" if "gvkey" in work.columns else ("tic" if "tic" in work.columns else None)
     if id_col is not None:
         per_sec = (
             work.groupby([id_col, "datadate"], as_index=False)["adj_price"]

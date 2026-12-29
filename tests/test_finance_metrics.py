@@ -6,7 +6,12 @@ import pytest
 
 from src._dates import normalize_date_series
 from src.finance.factor_model import _ols_alpha_beta
-from src.finance.returns import _build_compustat_returns, _to_datetime, build_market_proxy
+from src.finance.returns import (
+    _build_compustat_returns,
+    _clean_return_series,
+    _to_datetime,
+    build_market_proxy,
+)
 from src.finance.risk_metrics import (
     annualized_return,
     annualized_volatility,
@@ -183,6 +188,47 @@ def test_compustat_returns_adjusts_splits_and_ignores_bad_prices():
     ret_inf = _build_compustat_returns(df_inf)
     assert len(ret_inf) == 1
     assert ret_inf.iloc[0] == pytest.approx(0.10)
+
+
+def test_compustat_returns_fills_missing_factors_per_security():
+    # Missing/invalid ajexdi or trfd mid-series must not reset to 1.0 (fake jump/crash).
+    df = pd.DataFrame(
+        {
+            "gvkey": ["001", "001", "001", "002", "002"],
+            "datadate": [
+                "2024-01-04",
+                "2024-01-02",
+                "2024-01-03",
+                "2024-01-02",
+                "2024-01-03",
+            ],
+            "prccd": [100.0, 100.0, 100.0, 50.0, 55.0],
+            "ajexdi": [4.0, 4.0, np.nan, np.nan, np.nan],
+            "trfd": [2.0, 2.0, -1.0, np.nan, np.nan],
+        }
+    )
+    ret = _build_compustat_returns(df)
+    # 2024-01-03: gvkey 001 is 0.0% (not +100%/-50%), gvkey 002 is +10.0% -> avg +5.0%.
+    assert ret.loc[pd.Timestamp("2024-01-03")] == pytest.approx(0.05)
+    # 2024-01-04: gvkey 001 is 0.0%.
+    assert ret.loc[pd.Timestamp("2024-01-04")] == pytest.approx(0.0)
+
+
+def test_clean_return_series_handles_object_index_with_mixed_timezones():
+    idx = pd.Index(
+        [
+            pd.Timestamp("2024-01-02 00:00:00-05:00"),
+            pd.Timestamp("2024-01-02"),
+            pd.Timestamp("2024-01-03 16:00:00+00:00"),
+        ],
+        dtype=object,
+    )
+    cleaned = _clean_return_series(pd.Series([0.02, 0.04, 0.01], index=idx))
+    assert list(cleaned.index) == [
+        pd.Timestamp("2024-01-02"),
+        pd.Timestamp("2024-01-03"),
+    ]
+    assert list(cleaned.values) == pytest.approx([0.03, 0.01])
 
 
 def test_ols_alpha_beta_degenerate_and_duplicate_inputs():
