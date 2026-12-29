@@ -25,6 +25,11 @@ def _find_column_case_insensitive(df: pd.DataFrame, target: str) -> str | None:
     return mapping.get(target.lower())
 
 
+def _column_as_series(df: pd.DataFrame, col: str) -> pd.Series:
+    selected = df[col]
+    return selected if isinstance(selected, pd.Series) else selected.iloc[:, 0]
+
+
 def _load_provider_frames(data_dir: Path) -> Dict[str, pd.DataFrame]:
     return {
         "Yahoo": pd.read_csv(data_dir / "yahoo_portfolio_history.csv"),
@@ -62,7 +67,7 @@ def _compute_timeliness(frames: Dict[str, pd.DataFrame]) -> Dict[str, float]:
         if not date_col or df.empty:
             provider_max_dates[provider] = None
             continue
-        series = normalize_date_series(df[date_col])
+        series = normalize_date_series(_column_as_series(df, date_col))
         non_date_cols = [c for c in df.columns if c != date_col]
         observation_cols = [
             c for c in non_date_cols if c.lower() not in _IDENTIFIER_COLUMNS
@@ -127,7 +132,7 @@ def _compute_integrity(data_dir: Path, frames: Dict[str, pd.DataFrame]) -> Dict[
             yahoo_ratio = float(any_event.mean())
 
     crsp_ratio = (
-        float(frames["CRSP"][cfacpr_col].notna().mean())
+        float(_column_as_series(frames["CRSP"], cfacpr_col).notna().mean())
         if cfacpr_col is not None and not frames["CRSP"].empty
         else 0.0
     )
@@ -135,7 +140,9 @@ def _compute_integrity(data_dir: Path, frames: Dict[str, pd.DataFrame]) -> Dict[
     comp_parts = []
     for col in (ajexdi_col, trfd_col):
         if col is not None and not frames["Compustat"].empty:
-            comp_parts.append(float(frames["Compustat"][col].notna().mean()))
+            comp_parts.append(
+                float(_column_as_series(frames["Compustat"], col).notna().mean())
+            )
     comp_ratio = sum(comp_parts) / len(comp_parts) if comp_parts else 0.0
 
     return {

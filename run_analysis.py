@@ -55,19 +55,29 @@ def _build_recommendation_matrix(
     return merged
 
 
+def _top_provider(df: pd.DataFrame, col: str) -> str:
+    if df.empty or col not in df.columns or "provider" not in df.columns:
+        return "N/A"
+    values = pd.to_numeric(df[col], errors="coerce").replace(
+        [float("inf"), float("-inf")], float("nan")
+    )
+    valid = values.dropna()
+    if valid.empty:
+        return "N/A"
+    return str(df.loc[valid.idxmax(), "provider"])
+
+
 def _write_executive_summary(
     dq: pd.DataFrame,
     risk: pd.DataFrame,
     recommendation: pd.DataFrame,
     output_path: Path,
 ) -> None:
-    top_quality = dq.sort_values("weighted_score", ascending=False).iloc[0]["provider"] if not dq.empty else "N/A"
-    top_sharpe = risk.sort_values("sharpe_ratio", ascending=False).iloc[0]["provider"] if not risk.empty else "N/A"
+    top_quality = _top_provider(dq, "weighted_score")
+    top_sharpe = _top_provider(risk, "sharpe_ratio")
 
     def top_provider(col: str) -> str:
-        if recommendation.empty or col not in recommendation.columns:
-            return "N/A"
-        return recommendation.sort_values(col, ascending=False).iloc[0]["provider"]
+        return _top_provider(recommendation, col)
 
     text = f"""# Executive Summary
 

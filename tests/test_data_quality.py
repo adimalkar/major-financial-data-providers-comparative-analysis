@@ -16,6 +16,7 @@ from src.data_quality.metrics import (
 from src.data_quality.rules import evaluate_thresholds, load_quality_config
 from src.data_quality.scorecard import (
     _compute_consistency,
+    _compute_integrity,
     _compute_timeliness,
     build_data_quality_scorecard,
 )
@@ -315,3 +316,37 @@ def test_compute_timeliness_excludes_identifier_only_placeholders():
         "Compustat": pd.DataFrame({"datadate": ["2025-12-09"], "gvkey": [100], "tic": ["A"]}),
     }
     assert _compute_timeliness(id_only) == {"CRSP": 100.0, "Compustat": 100.0}
+
+
+def test_scorecard_handles_duplicate_date_and_factor_columns(tmp_path: Path):
+    frames = {
+        "Yahoo": pd.DataFrame(
+            [["2025-12-08", "2025-12-08", 100.0]],
+            columns=["Date", "Date", "total_value"],
+        ),
+        "CRSP": pd.DataFrame(
+            [["2025-12-09", "2025-12-09", 50.0, 1.0, 1.0]],
+            columns=["date", "date", "prc", "cfacpr", "cfacpr"],
+        ),
+        "Compustat": pd.DataFrame(
+            [["2025-12-09", "2025-12-09", 50.0, 1.0, 1.0, np.nan, np.nan]],
+            columns=[
+                "datadate",
+                "datadate",
+                "prccd",
+                "ajexdi",
+                "ajexdi",
+                "trfd",
+                "trfd",
+            ],
+        ),
+    }
+    timeliness = _compute_timeliness(frames)
+    assert timeliness["CRSP"] == 100.0
+    assert timeliness["Compustat"] == 100.0
+    assert timeliness["Yahoo"] == pytest.approx(100.0 * (1.0 - 1.0 / 365.0))
+
+    integrity = _compute_integrity(tmp_path, frames)
+    assert integrity["Yahoo"] == 0.0
+    assert integrity["CRSP"] == 100.0
+    assert integrity["Compustat"] == 50.0
