@@ -84,6 +84,9 @@ def _build_compustat_returns(df: pd.DataFrame) -> pd.Series:
     if "trfd" in work.columns:
         adj_price = adj_price * _clean_adjustment_factor(work, "trfd", id_col)
     work["adj_price"] = adj_price
+    work = work[np.isfinite(work["adj_price"]) & (work["adj_price"] > 0)]
+    if work.empty:
+        return pd.Series(dtype=float)
 
     if id_col is not None:
         per_sec = (

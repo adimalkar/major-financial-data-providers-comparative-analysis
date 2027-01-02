@@ -18,6 +18,7 @@ from src.data_quality.scorecard import (
     _compute_consistency,
     _compute_integrity,
     _compute_timeliness,
+    _pairwise_abs_pct_diff,
     build_data_quality_scorecard,
 )
 
@@ -350,3 +351,97 @@ def test_scorecard_handles_duplicate_date_and_factor_columns(tmp_path: Path):
     assert integrity["Yahoo"] == 0.0
     assert integrity["CRSP"] == 100.0
     assert integrity["Compustat"] == 50.0
+
+
+def test_load_quality_config_and_evaluate_thresholds_validation(tmp_path: Path):
+    for bad_yaml in [
+        "weights: {a: 1}\nthresholds: {a: not_a_number}\n",
+        "weights: {a: 1}\nthresholds: {a: true}\n",
+        "weights: {a: 1}\nthresholds: {a: .inf}\n",
+        "weights: {a: 1}\nthresholds: {a: .nan}\n",
+    ]:
+        cfg = tmp_path / "bad_thresh.yaml"
+        cfg.write_text(bad_yaml, encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_quality_config(cfg)
+
+    for bad_thresh in [True, "bad", float("inf"), float("nan")]:
+        with pytest.raises(ValueError):
+            evaluate_thresholds({"a": 50.0}, {"a": bad_thresh})  # type: ignore[dict-item]
+
+    out = evaluate_thresholds(
+        {
+            "inf_score": float("inf"),
+            "neg_inf_score": float("-inf"),
+            "bool_score": True,  # type: ignore[dict-item]
+            "valid_pass": 80.0,
+        },
+        {
+            "inf_score": 50.0,
+            "neg_inf_score": 0.0,
+            "bool_score": 1.0,
+            "valid_pass": 80.0,
+        },
+    )
+    assert out == {
+        "inf_score_status": "fail",
+        "neg_inf_score_status": "pass",
+        "bool_score_status": "fail",
+        "valid_pass_status": "pass",
+    }
+
+
+def test_pairwise_diff_fallback_and_duplicate_cols_and_integrity_nonfinite(
+    tmp_path: Path,
+):
+    dup_comp = pd.DataFrame(
+        [[99.0, 99.0, 101.0, 101.0, 0.0]],
+        columns=[
+            "Yahoo_Close",
+            "Yahoo_Close",
+            "CRSP_Close",
+            "CRSP_Close",
+            "Yahoo_vs_CRSP_Diff",
+        ],
+    )
+    diff = _pairwise_abs_pct_diff(
+        dup_comp, "Yahoo_Close", "CRSP_Close", "Yahoo_vs_CRSP_Diff"
+    )
+    assert diff.iloc[0] == pytest.approx(2.0)
+
+    # All-NaN close columns should fall back to precomputed *_Diff columns.
+    fb_dir = tmp_path / "all_nan_close"
+    fb_dir.mkdir()
+    pd.DataFrame(
+        {
+            "Yahoo_Close": [np.nan, 0.0],
+            "CRSP_Close": [np.nan, 0.0],
+            "Compustat_Close": [np.nan, 0.0],
+            "Yahoo_vs_CRSP_Diff": [2.0, np.inf],
+            "Yahoo_vs_Comp_Diff": [2.0, 2.0],
+            "CRSP_vs_Comp_Diff": [0.0, 0.0],
+        }
+    ).to_csv(fb_dir / "price_comparison_analysis.csv", index=False)
+    fb_scores = _compute_consistency(fb_dir)
+    # Valid diffs: Yahoo=[2, 2, 2] (median 2 -> 80), CRSP=[2, 0, 0] (median 0 -> 100),
+    # Compustat=[2, 2, 0, 0] (median 1 -> 90).
+    assert fb_scores["Yahoo"] == pytest.approx(80.0)
+    assert fb_scores["CRSP"] == pytest.approx(100.0)
+    assert fb_scores["Compustat"] == pytest.approx(90.0)
+
+    # Non-finite values in Yahoo Dividends/Stock Splits must not count as events.
+    meta_dir = tmp_path / "yahoo_nonfinite"
+    meta_dir.mkdir()
+    pd.DataFrame(
+        {
+            "Dividends": [np.inf, -np.inf, 0.0, 0.25],
+            "Stock Splits": [0.0, np.nan, np.inf, 0.0],
+        }
+    ).to_csv(meta_dir / "meta_ticker_yahoo.csv", index=False)
+    empty_frames = {
+        "Yahoo": pd.DataFrame(),
+        "CRSP": pd.DataFrame(),
+        "Compustat": pd.DataFrame(),
+    }
+    integrity = _compute_integrity(meta_dir, empty_frames)
+    assert integrity["Yahoo"] == pytest.approx(25.0)

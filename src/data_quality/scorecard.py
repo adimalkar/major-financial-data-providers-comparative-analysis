@@ -91,12 +91,22 @@ def _pairwise_abs_pct_diff(
     fallback_diff_col: str,
 ) -> pd.Series:
     if left_col in comp.columns and right_col in comp.columns:
-        left = pd.to_numeric(comp[left_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
-        right = pd.to_numeric(comp[right_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        left = pd.to_numeric(
+            _column_as_series(comp, left_col), errors="coerce"
+        ).replace([np.inf, -np.inf], np.nan)
+        right = pd.to_numeric(
+            _column_as_series(comp, right_col), errors="coerce"
+        ).replace([np.inf, -np.inf], np.nan)
         denom = (left.abs() + right.abs()) / 2.0
         valid_denom = denom.where(denom > 0)
-        return ((left - right).abs() / valid_denom) * 100.0
-    return pd.to_numeric(comp.get(fallback_diff_col, pd.Series(dtype=float)), errors="coerce")
+        rel_diff = ((left - right).abs() / valid_denom) * 100.0
+        if rel_diff.notna().any() or fallback_diff_col not in comp.columns:
+            return rel_diff
+    if fallback_diff_col not in comp.columns:
+        return pd.Series(dtype=float)
+    return pd.to_numeric(
+        _column_as_series(comp, fallback_diff_col), errors="coerce"
+    ).replace([np.inf, -np.inf], np.nan)
 
 
 def _compute_consistency(data_dir: Path) -> Dict[str, float]:
@@ -127,8 +137,13 @@ def _compute_integrity(data_dir: Path, frames: Dict[str, pd.DataFrame]) -> Dict[
         div_col = _find_column_case_insensitive(y_meta, "dividends")
         split_col = _find_column_case_insensitive(y_meta, "stock splits")
         if not y_meta.empty and div_col and split_col:
-            any_event = ((pd.to_numeric(y_meta[div_col], errors="coerce").fillna(0) != 0) |
-                         (pd.to_numeric(y_meta[split_col], errors="coerce").fillna(0) != 0))
+            divs = pd.to_numeric(
+                _column_as_series(y_meta, div_col), errors="coerce"
+            ).replace([np.inf, -np.inf], np.nan)
+            splits = pd.to_numeric(
+                _column_as_series(y_meta, split_col), errors="coerce"
+            ).replace([np.inf, -np.inf], np.nan)
+            any_event = (divs.fillna(0) != 0) | (splits.fillna(0) != 0)
             yahoo_ratio = float(any_event.mean())
 
     crsp_ratio = (

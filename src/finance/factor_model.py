@@ -25,24 +25,51 @@ def _ols_alpha_beta(y: pd.Series, x: pd.Series) -> Dict[str, float]:
     x_vals = aligned.iloc[:, 1].to_numpy(dtype=float)
     x_mean = float(x_vals.mean())
     y_mean = float(y_vals.mean())
-    var_x = float(np.mean((x_vals - x_mean) ** 2))
-    if not np.isfinite(var_x) or var_x <= 1e-18:
+    if not (np.isfinite(x_mean) and np.isfinite(y_mean)):
+        return {"alpha_annual": 0.0, "beta": 0.0, "r_squared": 0.0}
+
+    x_centered = x_vals - x_mean
+    y_centered = y_vals - y_mean
+    x_scale = float(np.max(np.abs(x_centered)))
+    y_scale = float(np.max(np.abs(y_centered)))
+    if not (np.isfinite(x_scale) and np.isfinite(y_scale)):
+        return {"alpha_annual": 0.0, "beta": 0.0, "r_squared": 0.0}
+
+    x_u = x_centered / x_scale if x_scale > 0.0 else np.zeros_like(x_centered)
+    scaled_var_x = float(np.mean(x_u ** 2))
+    scaled_std_x = float(np.sqrt(scaled_var_x))
+    if (
+        x_scale == 0.0
+        or not np.isfinite(scaled_var_x)
+        or (x_scale * scaled_std_x) <= 1e-9
+    ):
+        beta = 0.0
+        alpha_daily = y_mean
+        r_squared = 0.0
+    elif y_scale == 0.0:
         beta = 0.0
         alpha_daily = y_mean
         r_squared = 0.0
     else:
-        cov = float(np.mean((x_vals - x_mean) * (y_vals - y_mean)))
-        beta = cov / var_x
+        y_u = y_centered / y_scale
+        scaled_cov = float(np.mean(x_u * y_u))
+        scaled_beta = scaled_cov / scaled_var_x
+        beta = float(scaled_beta * (y_scale / x_scale))
+        if not np.isfinite(beta):
+            return {"alpha_annual": 0.0, "beta": 0.0, "r_squared": 0.0}
         alpha_daily = y_mean - beta * x_mean
-        y_hat = alpha_daily + beta * x_vals
-        ss_res = float(np.sum((y_vals - y_hat) ** 2))
-        ss_tot = float(np.sum((y_vals - y_mean) ** 2))
-        if not np.isfinite(ss_tot) or ss_tot <= 1e-18:
+        y_u_hat = scaled_beta * x_u
+        ss_res_u = float(np.sum((y_u - y_u_hat) ** 2))
+        ss_tot_u = float(np.sum(y_u ** 2))
+        scaled_std_y = float(np.sqrt(np.mean(y_u ** 2)))
+        if not np.isfinite(ss_tot_u) or (y_scale * scaled_std_y) <= 1e-9:
             r_squared = 0.0
         else:
-            r_squared = float(min(1.0, max(0.0, 1.0 - ss_res / ss_tot)))
+            r_squared = float(min(1.0, max(0.0, 1.0 - ss_res_u / ss_tot_u)))
 
-    if alpha_daily <= -1.0:
+    if not np.isfinite(alpha_daily):
+        alpha_annual = 0.0
+    elif alpha_daily <= -1.0:
         alpha_annual = -1.0
     else:
         log_alpha = TRADING_DAYS * float(np.log1p(alpha_daily))
