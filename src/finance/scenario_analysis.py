@@ -20,9 +20,11 @@ def _scenario_labels(market_returns: pd.Series) -> pd.Series:
 
 def _window_sensitivity(returns: pd.Series, windows: List[int]) -> Dict[str, float]:
     clean = pd.to_numeric(returns, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+    if not clean.index.is_monotonic_increasing:
+        clean = clean.sort_index()
     out: Dict[str, float] = {}
     for window in windows:
-        if window <= 0:
+        if isinstance(window, bool) or window <= 0:
             raise ValueError(f"Window size must be positive, got {window}.")
         if len(clean) < window:
             out[f"mean_return_{window}d"] = 0.0

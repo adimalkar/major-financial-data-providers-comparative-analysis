@@ -274,3 +274,65 @@ def test_scenario_analysis_empty_regime_and_invalid_window(tmp_path: Path):
     out_df = build_scenario_sensitivity(data_dir, tmp_path / "scenario.csv")
     assert not out_df.isna().any().any()
     assert (out_df["bear_mean_return"] == 0.0).all()
+
+
+def test_ols_alpha_beta_avoids_overflow_on_large_returns():
+    import warnings
+
+    idx = pd.date_range("2024-01-01", periods=5, freq="D")
+    huge = pd.Series([1e155, -1e155, 1e155, -1e155, 1e155], index=idx)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fit = _ols_alpha_beta(huge, huge)
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert fit["beta"] == pytest.approx(1.0)
+    assert fit["r_squared"] == pytest.approx(1.0)
+    assert fit["alpha_annual"] == pytest.approx(0.0)
+
+    # Constant y with varying x yields beta=0, r_squared=0.
+    const_y = pd.Series([0.001] * 5, index=idx)
+    varying_x = pd.Series([-0.02, -0.01, 0.0, 0.01, 0.02], index=idx)
+    fit_const = _ols_alpha_beta(const_y, varying_x)
+    assert fit_const["beta"] == 0.0
+    assert fit_const["r_squared"] == 0.0
+    assert np.isfinite(fit_const["alpha_annual"])
+
+    # Tiny variance (var_x <= 1e-18) still takes degenerate branch.
+    tiny_x = pd.Series([-1e-10, 0.0, 1e-10, 0.0, 1e-10], index=idx)
+    fit_tiny = _ols_alpha_beta(varying_x, tiny_x)
+    assert fit_tiny["beta"] == 0.0
+    assert fit_tiny["r_squared"] == 0.0
+
+    # Overflowed mean returns safe zeros without crashing.
+    overflow_mean = pd.Series([1e308] * 6, index=pd.date_range("2024-01-01", periods=6))
+    fit_ov = _ols_alpha_beta(overflow_mean, overflow_mean)
+    assert fit_ov == {"alpha_annual": 0.0, "beta": 0.0, "r_squared": 0.0}
+
+
+def test_compustat_returns_drops_nonfinite_adjusted_price():
+    df = pd.DataFrame(
+        {
+            "gvkey": ["001", "001", "001"],
+            "datadate": ["2024-01-02", "2024-01-03", "2024-01-04"],
+            "prccd": [1e308, 100.0, 110.0],
+            "ajexdi": [1e-10, 1.0, 1.0],
+            "trfd": [1.0, 1.0, 1.0],
+        }
+    )
+    ret = _build_compustat_returns(df)
+    assert list(ret.index) == [pd.Timestamp("2024-01-04")]
+    assert ret.iloc[0] == pytest.approx(0.10)
+
+
+def test_window_sensitivity_sorts_index_and_rejects_bool_window():
+    unsorted = pd.Series(
+        [1.0, 0.0, 0.0],
+        index=pd.to_datetime(["2024-01-03", "2024-01-01", "2024-01-02"]),
+    )
+    assert _window_sensitivity(unsorted, [1]) == {"mean_return_1d": pytest.approx(1.0)}
+    assert _window_sensitivity(unsorted, [2]) == {"mean_return_2d": pytest.approx(0.5)}
+
+    with pytest.raises(ValueError):
+        _window_sensitivity(unsorted, [True])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        _window_sensitivity(unsorted, [False])  # type: ignore[list-item]
